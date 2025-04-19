@@ -289,61 +289,92 @@ def train_bert4rec(model, train_loader, val_loader, num_epochs=10, lr=1e-4, pati
 
 
 if __name__ == '__main__':
-    config = {"MASK_PROB": 0.15,
-              "MAX_SEQ_LEN": 20,
-              "BATCH_SIZE": 256,
-              "NUM_EPOCHS": 30,
-              "HIDDEN_LAYER_SIZE": 128,
-              "NUM_LAYERS": 2,
-              "DROPOUT": 0.2,
-              "PATIENCE": 10,
-              "LEARNING_RATE": 1e-3,
-              "USE_GENRES": True,}
+    config = {
+        "NUM_RUNS": 5,
+        "MASK_PROB": 0.15,
+        "MAX_SEQ_LEN": 20,
+        "BATCH_SIZE": 256,
+        "NUM_EPOCHS": 10,
+        "HIDDEN_LAYER_SIZE": 128,
+        "NUM_LAYERS": 2,
+        "DROPOUT": 0.2,
+        "PATIENCE": 10,
+        "LEARNING_RATE": 1e-3,
+        "USE_GENRES": True,
+    }
     data_dir = 'data'
-    
+
+    # Load and preprocess once (same data for all runs)
     train, val, test, num_items, movie2genre_ids, genre_encoder = preprocess_movielens_1m(data_dir, config["MAX_SEQ_LEN"])
 
-    train_dataset = BERT4RecDataset(train, num_items, movie2genre_ids, genre_encoder)
-    val_dataset   = BERT4RecDataset(val,   num_items, movie2genre_ids, genre_encoder)
-    test_dataset  = BERT4RecDataset(test,  num_items, movie2genre_ids, genre_encoder)
+    train_dataset = BERT4RecDataset(train, num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
+    val_dataset   = BERT4RecDataset(val,   num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
+    test_dataset  = BERT4RecDataset(test,  num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
 
     train_loader = DataLoader(train_dataset, batch_size=config["BATCH_SIZE"], shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=config["BATCH_SIZE"])
     test_loader = DataLoader(test_dataset, batch_size=config["BATCH_SIZE"])
-    
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    print(f"\nTraining with config: {config}")
-    model = BERT4Rec(num_items, hidden_size=config["HIDDEN_LAYER_SIZE"],
-                num_layers=config["NUM_LAYERS"], dropout=config["DROPOUT"],
-                use_genres=config["USE_GENRES"], len_genre_vocab=len(genre_encoder))
-    train_losses, val_ndcgs, val_recalls = train_bert4rec(
-        model, train_loader, val_loader,
-        device=device,
-        num_epochs=config["NUM_EPOCHS"],
-        lr=config["LEARNING_RATE"],
-        patience=config["PATIENCE"]
-    )
+    # Storage for all runs
+    all_train_losses = []
+    all_val_ndcgs = []
+    all_val_recalls = []
 
-    # Plotting
-    epochs = range(1, len(train_losses) + 1)
+    for run in range(config["NUM_RUNS"]):
+        print(f"Run {run + 1}/{config['NUM_RUNS']} with config: {config}")
+        model = BERT4Rec(
+            num_items,
+            hidden_size=config["HIDDEN_LAYER_SIZE"],
+            num_layers=config["NUM_LAYERS"],
+            dropout=config["DROPOUT"],
+            use_genres=config["USE_GENRES"],
+            len_genre_vocab=len(genre_encoder)
+        )
 
-    plt.figure()
-    plt.plot(epochs, train_losses, label='Train Loss')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('Training Loss per Epoch')
-    plt.legend()
-    plt.grid(True)
+        train_losses, val_ndcgs, val_recalls = train_bert4rec(
+            model, train_loader, val_loader,
+            device=device,
+            num_epochs=config["NUM_EPOCHS"],
+            lr=config["LEARNING_RATE"],
+            patience=config["PATIENCE"]
+        )
+
+        all_train_losses.append(train_losses)
+        all_val_ndcgs.append(val_ndcgs)
+        all_val_recalls.append(val_recalls)
+
+    # Convert to numpy arrays for mean/std computation
+    all_train_losses = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_train_losses])
+    all_val_ndcgs = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_val_ndcgs])
+    all_val_recalls = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_val_recalls])
+
+    epochs = np.arange(1, config["NUM_EPOCHS"] + 1)
+
+    def plot_with_std(ax, values, label, color):
+        mean = np.nanmean(values, axis=0)
+        std = np.nanstd(values, axis=0)
+        ax.plot(epochs, mean, label=label, color=color)
+        ax.fill_between(epochs, mean - std, mean + std, alpha=0.3, color=color)
+
+    fig, ax = plt.subplots()
+    plot_with_std(ax, all_train_losses, 'Train Loss', 'blue')
+    ax.set_title('Train Loss (avg ± std)')
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Loss')
+    ax.grid(True)
+    ax.legend()
     plt.show()
 
-    plt.figure()
-    plt.plot(epochs, val_ndcgs, label='Validation NDCG@10')
-    plt.plot(epochs, val_recalls, label='Validation Recall@10')
-    plt.xlabel('Epoch')
-    plt.ylabel('Score')
-    plt.title('Validation Metrics per Epoch')
-    plt.legend()
-    plt.grid(True)
+    fig, ax = plt.subplots()
+    plot_with_std(ax, all_val_ndcgs, 'Validation NDCG@10', 'green')
+    plot_with_std(ax, all_val_recalls, 'Validation Recall@10', 'orange')
+    ax.set_title('Validation Metrics (avg ± std)')
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Score')
+    ax.grid(True)
+    ax.legend()
     plt.show()
+
