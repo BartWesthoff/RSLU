@@ -3,6 +3,7 @@ import zipfile
 import urllib.request
 import pandas as pd
 from tqdm import tqdm
+import math
 import optuna
 import torch
 import torch.nn as nn
@@ -184,18 +185,26 @@ class BERT4Rec(nn.Module):
     
 
 def mask_sequence(seq, mask_token_id, mask_prob=0.15):
-    input_ids = []
-    labels = []
+    input_ids = list(seq)  # copy
+    labels = [-100] * len(seq)  # initially, no labels to predict
 
-    for item in seq:
-        prob = np.random.rand()
-        if prob < mask_prob and item != 0:
-            input_ids.append(mask_token_id)
-            labels.append(item)
-        else:
-            input_ids.append(item)
-            labels.append(-100)
-    
+    # Identify non-padding token indices
+    valid_indices = [i for i, item in enumerate(seq) if item != 0]
+
+    if len(valid_indices) == 0:
+        # If the entire sequence is padding (unlikely but safe guard)
+        return input_ids, labels
+
+    # How many tokens to mask?
+    num_to_mask = math.ceil(mask_prob * len(valid_indices))
+
+    # Randomly choose indices to mask
+    masked_indices = np.random.choice(valid_indices, size=num_to_mask, replace=False)
+
+    for idx in masked_indices:
+        labels[idx] = input_ids[idx]  # set label to the original token
+        input_ids[idx] = mask_token_id  # replace input with MASK token
+
     return input_ids, labels
 
 class BERT4RecDataset(Dataset):
@@ -290,91 +299,132 @@ def train_bert4rec(model, train_loader, val_loader, num_epochs=10, lr=1e-4, pati
 
 if __name__ == '__main__':
     config = {
-        "NUM_RUNS": 5,
+        "NUM_RUNS": 3,
         "MASK_PROB": 0.15,
         "MAX_SEQ_LEN": 20,
         "BATCH_SIZE": 256,
-        "NUM_EPOCHS": 10,
-        "HIDDEN_LAYER_SIZE": 128,
+        "NUM_EPOCHS": 50,
+        "HIDDEN_LAYER_SIZE": 256,
         "NUM_LAYERS": 2,
-        "DROPOUT": 0.2,
-        "PATIENCE": 10,
+        "DROPOUT": 0.1,
+        "PATIENCE": 5,
         "LEARNING_RATE": 1e-3,
-        "USE_GENRES": True,
     }
+
     data_dir = 'data'
-
-    # Load and preprocess once (same data for all runs)
-    train, val, test, num_items, movie2genre_ids, genre_encoder = preprocess_movielens_1m(data_dir, config["MAX_SEQ_LEN"])
-
-    train_dataset = BERT4RecDataset(train, num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
-    val_dataset   = BERT4RecDataset(val,   num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
-    test_dataset  = BERT4RecDataset(test,  num_items, movie2genre_ids, genre_encoder, use_genres=config["USE_GENRES"])
-
-    train_loader = DataLoader(train_dataset, batch_size=config["BATCH_SIZE"], shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=config["BATCH_SIZE"])
-    test_loader = DataLoader(test_dataset, batch_size=config["BATCH_SIZE"])
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    # Storage for all runs
-    all_train_losses = []
-    all_val_ndcgs = []
-    all_val_recalls = []
+    train, val, test, num_items, movie2genre_ids, genre_encoder = preprocess_movielens_1m(data_dir, config["MAX_SEQ_LEN"])
 
-    for run in range(config["NUM_RUNS"]):
-        print(f"Run {run + 1}/{config['NUM_RUNS']} with config: {config}")
-        model = BERT4Rec(
-            num_items,
-            hidden_size=config["HIDDEN_LAYER_SIZE"],
-            num_layers=config["NUM_LAYERS"],
-            dropout=config["DROPOUT"],
-            use_genres=config["USE_GENRES"],
-            len_genre_vocab=len(genre_encoder)
-        )
+    results = {True: {}, False: {}}
 
-        train_losses, val_ndcgs, val_recalls = train_bert4rec(
-            model, train_loader, val_loader,
-            device=device,
-            num_epochs=config["NUM_EPOCHS"],
-            lr=config["LEARNING_RATE"],
-            patience=config["PATIENCE"]
-        )
+    for use_genres in [True, False]:
+        print(f"\nRunning experiments with USE_GENRES = {use_genres}")
+        
+        train_dataset = BERT4RecDataset(train, num_items, movie2genre_ids, genre_encoder, use_genres=use_genres)
+        val_dataset = BERT4RecDataset(val, num_items, movie2genre_ids, genre_encoder, use_genres=use_genres)
+        test_dataset = BERT4RecDataset(test, num_items, movie2genre_ids, genre_encoder, use_genres=use_genres)
 
-        all_train_losses.append(train_losses)
-        all_val_ndcgs.append(val_ndcgs)
-        all_val_recalls.append(val_recalls)
+        train_loader = DataLoader(train_dataset, batch_size=config["BATCH_SIZE"], shuffle=True)
+        val_loader = DataLoader(val_dataset, batch_size=config["BATCH_SIZE"])
+        test_loader = DataLoader(test_dataset, batch_size=config["BATCH_SIZE"])
 
-    # Convert to numpy arrays for mean/std computation
-    all_train_losses = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_train_losses])
-    all_val_ndcgs = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_val_ndcgs])
-    all_val_recalls = np.array([np.pad(x, (0, config["NUM_EPOCHS"] - len(x)), constant_values=np.nan) for x in all_val_recalls])
+        all_train_losses = []
+        all_val_ndcgs = []
+        all_val_recalls = []
+        all_test_ndcgs = []
+        all_test_recalls = []
+
+        for run in range(config["NUM_RUNS"]):
+            print(f"Run {run+1}/{config['NUM_RUNS']}")
+
+            model = BERT4Rec(
+                num_items,
+                hidden_size=config["HIDDEN_LAYER_SIZE"],
+                num_layers=config["NUM_LAYERS"],
+                dropout=config["DROPOUT"],
+                use_genres=use_genres,
+                len_genre_vocab=len(genre_encoder)
+            )
+
+            train_losses, val_ndcgs, val_recalls = train_bert4rec(
+                model, train_loader, val_loader,
+                device=device,
+                num_epochs=config["NUM_EPOCHS"],
+                lr=config["LEARNING_RATE"],
+                patience=config["PATIENCE"]
+            )
+
+            # Reload best model for test evaluation
+            model.load_state_dict(torch.load("best_model.pt"))
+            test_ndcg, test_recall = evaluate_ndcg_and_recall(model, test_loader, device=device)
+
+            all_train_losses.append(np.pad(train_losses, (0, config["NUM_EPOCHS"] - len(train_losses)), constant_values=np.nan))
+            all_val_ndcgs.append(np.pad(val_ndcgs, (0, config["NUM_EPOCHS"] - len(val_ndcgs)), constant_values=np.nan))
+            all_val_recalls.append(np.pad(val_recalls, (0, config["NUM_EPOCHS"] - len(val_recalls)), constant_values=np.nan))
+            all_test_ndcgs.append(test_ndcg)
+            all_test_recalls.append(test_recall)
+
+        results[use_genres]["train_losses"] = np.array(all_train_losses)
+        results[use_genres]["val_ndcgs"] = np.array(all_val_ndcgs)
+        results[use_genres]["val_recalls"] = np.array(all_val_recalls)
+        results[use_genres]["test_ndcgs"] = np.array(all_test_ndcgs)
+        results[use_genres]["test_recalls"] = np.array(all_test_recalls)
+
+    # ------- Plotting --------
 
     epochs = np.arange(1, config["NUM_EPOCHS"] + 1)
 
-    def plot_with_std(ax, values, label, color):
-        mean = np.nanmean(values, axis=0)
-        std = np.nanstd(values, axis=0)
-        ax.plot(epochs, mean, label=label, color=color)
-        ax.fill_between(epochs, mean - std, mean + std, alpha=0.3, color=color)
+    def plot_loss(results):
+        fig, ax = plt.subplots()
+        for use_genres, color in zip([True, False], ['green', 'red']):
+            mean = np.nanmean(results[use_genres]["train_losses"], axis=0)
+            std = np.nanstd(results[use_genres]["train_losses"], axis=0)
+            label = f"USE_GENRES={use_genres}"
+            ax.plot(epochs, mean, label=label, color=color)
+            ax.fill_between(epochs, mean - std, mean + std, alpha=0.3, color=color)
+        ax.set_title('Training Loss')
+        ax.set_xlabel('Epoch')
+        ax.set_ylabel('Loss')
+        ax.legend()
+        ax.grid()
+        plt.show()
 
-    fig, ax = plt.subplots()
-    plot_with_std(ax, all_train_losses, 'Train Loss', 'blue')
-    ax.set_title('Train Loss (avg ± std)')
-    ax.set_xlabel('Epoch')
-    ax.set_ylabel('Loss')
-    ax.grid(True)
-    ax.legend()
-    plt.show()
+    def plot_metrics(results):
+        fig, ax = plt.subplots()
+        for use_genres, color in zip([True, False], ['green', 'red']):
+            mean_ndcg = np.nanmean(results[use_genres]["val_ndcgs"], axis=0)
+            std_ndcg = np.nanstd(results[use_genres]["val_ndcgs"], axis=0)
+            mean_recall = np.nanmean(results[use_genres]["val_recalls"], axis=0)
+            std_recall = np.nanstd(results[use_genres]["val_recalls"], axis=0)
+            label_ndcg = f"NDCG@10 USE_GENRES={use_genres}"
+            label_recall = f"Recall@10 USE_GENRES={use_genres}"
 
-    fig, ax = plt.subplots()
-    plot_with_std(ax, all_val_ndcgs, 'Validation NDCG@10', 'green')
-    plot_with_std(ax, all_val_recalls, 'Validation Recall@10', 'orange')
-    ax.set_title('Validation Metrics (avg ± std)')
-    ax.set_xlabel('Epoch')
-    ax.set_ylabel('Score')
-    ax.grid(True)
-    ax.legend()
-    plt.show()
+            ax.plot(epochs, mean_ndcg, label=label_ndcg, linestyle='-')
+            ax.fill_between(epochs, mean_ndcg - std_ndcg, mean_ndcg + std_ndcg, alpha=0.2)
+            ax.plot(epochs, mean_recall, label=label_recall, linestyle='--')
+            ax.fill_between(epochs, mean_recall - std_recall, mean_recall + std_recall, alpha=0.2)
+        ax.set_title('Validation Metrics')
+        ax.set_xlabel('Epoch')
+        ax.set_ylabel('Score')
+        ax.legend()
+        ax.grid()
+        plt.show()
+
+    plot_loss(results)
+    plot_metrics(results)
+
+    # ------- Print Test Results --------
+    print("\n=== Test Results ===")
+    for use_genres in [True, False]:
+        mean_ndcg = np.mean(results[use_genres]["test_ndcgs"])
+        std_ndcg = np.std(results[use_genres]["test_ndcgs"])
+        mean_recall = np.mean(results[use_genres]["test_recalls"])
+        std_recall = np.std(results[use_genres]["test_recalls"])
+
+        print(f"USE_GENRES={use_genres}")
+        print(f"Test NDCG@10: {mean_ndcg:.4f} ± {std_ndcg:.4f}")
+        print(f"Test Recall@10: {mean_recall:.4f} ± {std_recall:.4f}\n")
+
 
