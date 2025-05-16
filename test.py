@@ -144,14 +144,12 @@ def preprocess_movielens_1m(data_dir='data', max_seq_len=20, seed=42):
 
 
 # https://huggingface.co/docs/transformers/v4.51.3/en/model_doc/bert#transformers.BertModel
-# versie klopt niet maar info wel accuraat
-# ff kijken of al die requirments al in het BertModel zitten
-# stuk sneller en geen performance bugs
 class BERT4Rec(nn.Module):
     def __init__(self, num_items, len_genre_vocab, use_genres=True, hidden_size=256, num_layers=2, num_heads=4, max_seq_len=20, dropout=0.2):
         super().__init__()
         self.max_seq_len = max_seq_len
         self.use_genres = use_genres
+
         config = BertConfig(
             vocab_size=num_items + 1,
             hidden_size=hidden_size,
@@ -163,27 +161,54 @@ class BERT4Rec(nn.Module):
         )
 
         self.item_embedding = nn.Embedding(num_items + 1, hidden_size)
+        self.position_embedding = nn.Embedding(max_seq_len, hidden_size)
+
         if use_genres:
-            self.genre_embedding = nn.Embedding(len_genre_vocab + 1, hidden_size) 
+            self.genre_embedding = nn.Embedding(len_genre_vocab + 1, hidden_size)
 
         self.bert = BertModel(config)
         self.output = nn.Linear(hidden_size, num_items)
 
     def forward(self, input_ids, attention_mask=None, genre_ids=None):
+        device = input_ids.device
+        batch_size, seq_len = input_ids.size()
+
         item_embs = self.item_embedding(input_ids)  # [B, T, H]
+        pos_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(batch_size, -1)
+        pos_embs = self.position_embedding(pos_ids)  # [B, T, H]
+        
+        combined_embs = item_embs + pos_embs
 
         if self.use_genres and genre_ids is not None:
             genre_embs = self.genre_embedding(genre_ids)  # [B, T, G, H]
-            genre_embs = genre_embs.mean(dim=2)          # [B, T, H]
-            combined_embs = item_embs + genre_embs
-        else:
-            combined_embs = item_embs
+            genre_embs = genre_embs.mean(dim=2)  # [B, T, H]
+            combined_embs += genre_embs
 
         out = self.bert(inputs_embeds=combined_embs, attention_mask=attention_mask)
-        logits = self.output(out.last_hidden_state)
+        logits = self.output(out.last_hidden_state)  # [B, T, Vocab_size]
         return logits
     
+    # model.predict(test_dataset, k=10)
+    def predict(self, dataset, k=10, batch_size=256, device='cuda'):
+        self.eval()
+        from torch.utils.data import DataLoader
+        import torch.nn.functional as F
 
+        dataloader = DataLoader(dataset, batch_size=batch_size)
+        topk_items_all = []
+        with torch.no_grad():
+            for batch in dataloader:
+                input_ids = batch['input_ids'].to(device)
+                attention_mask = batch['attention_mask'].to(device)
+                genre_ids = batch['genre_ids'].to(device)
+
+                logits = self(input_ids, attention_mask, genre_ids)
+                probs = F.softmax(logits, dim=-1)
+                topk_items = torch.topk(probs, k=k, dim=-1).indices
+                topk_items_all.append(topk_items.cpu())
+
+        return torch.cat(topk_items_all, dim=0)
+    
 def mask_sequence(seq, mask_token_id, mask_prob=0.15):
     input_ids = list(seq)  # copy
     labels = [-100] * len(seq)  # initially, no labels to predict
@@ -329,7 +354,44 @@ def objective(trial):
 
     return ndcg
 
+def plot_with_std(ax, values, label, color):
+    mean = np.nanmean(values, axis=0)
+    std = np.nanstd(values, axis=0)
+    ax.plot(epochs, mean, label=label, color=color)
+    ax.fill_between(epochs, mean - std, mean + std, alpha=0.3, color=color)
 
+# create test results from test_loader and validate using NDCG and Recall
+def create_test_results_and_validate(model, test_loader, device='cuda', k=10):
+    model.eval()
+    all_results = []
+    ndcg_scores = []
+    recall_at_k_scores = []
+    with torch.no_grad():
+        for batch in test_loader:
+            input_ids = batch['input_ids'].to(device)
+            attention_mask = batch['attention_mask'].to(device)
+            genre_ids = batch['genre_ids'].to(device)
+            labels = batch['labels'].to(device)
+
+            logits = model(input_ids, attention_mask, genre_ids)
+            probs = F.softmax(logits, dim=-1)
+            topk_items = torch.topk(probs, k=k, dim=-1).indices
+            all_results.append(topk_items.cpu())
+
+            # Compute NDCG for each sequence in the batch
+            for i in range(input_ids.size(0)):
+                true_pos = (labels[i] != -100).nonzero(as_tuple=True)[0]
+                for pos in true_pos:
+                    true_item = labels[i][pos].item()
+                    preds = topk_items[i][pos].tolist()
+                    relevance = [1 if x == true_item else 0 for x in preds]
+                    ndcg_scores.append(ndcg_at_k(relevance, k))
+                    recall_at_k_scores.append(recall_at_k(relevance, k))
+
+    avg_ndcg = np.mean(ndcg_scores) if ndcg_scores else 0.0
+    avg_recall_at_k = np.mean(recall_at_k_scores) if recall_at_k_scores else 0.0
+    return torch.cat(all_results, dim=0), avg_ndcg, avg_recall_at_k
+ 
 if __name__ == '__main__':
     config = {
         "NUM_RUNS": 1,
@@ -410,5 +472,3 @@ if __name__ == '__main__':
     plt.grid(True, axis='y', linestyle='--', alpha=0.7)
     plt.savefig("Importance.png", dpi=300)
     plt.show()
-
-
