@@ -6,8 +6,8 @@ class LightGCN(nn.Module):
     def __init__(self, n_users, n_items, embedding_dim, n_layers, edge_index):
         super().__init__()
         self.n_layers = n_layers
-        self.embedding_user = nn.Embedding(n_users, embedding_dim)
-        self.embedding_item = nn.Embedding(n_items, embedding_dim)
+        self.user_embedding = nn.Embedding(n_users, embedding_dim)
+        self.item_embedding = nn.Embedding(n_items, embedding_dim)
         nn.init.xavier_uniform_(self.embedding_user.weight)
         nn.init.xavier_uniform_(self.embedding_item.weight)
 

@@ -72,19 +72,17 @@ def split_data(
     return edge_index_train, user_pos_train, user_pos_val
 
 
-def sample_batch(edge_index, n_users, n_items, batch_size):
-    """
-    Uniformly samples (user, pos_item, neg_item) triplets
-    """
-    users = np.random.randint(0, n_users, size=batch_size)
+def sample_batch(user_pos, n_users, n_items, batch_size):
+    valid_users = [u for u in user_pos if len(user_pos[u]) > 0]
+    users = np.random.choice(valid_users, size=batch_size)
     pos_items = []
     neg_items = []
 
     for u in users:
-        pos = random.choice(list(user_pos_dict[u]))
+        pos = random.choice(list(user_pos[u]))
         while True:
-            neg = random.randint(n_users, n_users + n_items - 1)
-            if neg not in user_pos_dict[u]:
+            neg = random.randint(0, n_items - 1)
+            if neg not in user_pos[u]:
                 break
         pos_items.append(pos)
         neg_items.append(neg)
