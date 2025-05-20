@@ -1,104 +1,141 @@
-"""
-Evaluate a trained LightGCN on the A3 **test** set.
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"
 
-Run:
-    python evaluate_lightgcn_test.py
-"""
-import random
+import pandas as pd
+import torch
+from torch_geometric.data import Data
+from torch_geometric.utils import degree
+import faiss
+import numpy as np
 from collections import defaultdict
 
-import numpy as np
-import torch
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+EMB_DIM = 64
+N_LAYERS = 3
+MODEL_PATH = "assignment3/lightgcn/lightgcn_model2.pt"
+TRAIN_PATH = "assignment3/data/train.csv"
+TEST_PATH = "assignment3/data/test.csv"
 
-from src.dataset import load_data
-from src.model    import LightGCN
-from evaluate     import evaluate, evaluate_batched
+# Load your trained LightGCN model (exact same definition as training)
+class LightGCN(torch.nn.Module):
+    def __init__(self, n_users, n_items, emb_dim, n_layers):
+        super().__init__()
+        self.user_embedding = torch.nn.Embedding(n_users, emb_dim)
+        self.item_embedding = torch.nn.Embedding(n_items, emb_dim)
+        self.n_layers = n_layers
 
+    def forward(self, edge_index, edge_weight):
+        x = torch.cat([self.user_embedding.weight, self.item_embedding.weight], dim=0)
+        all_emb = [x]
+        adj = torch.sparse_coo_tensor(edge_index, edge_weight, (x.size(0), x.size(0)))
+        for _ in range(self.n_layers):
+            x = torch.sparse.mm(adj, x)
+            x = torch.nn.functional.normalize(x, dim=1)
+            all_emb.append(x)
+        final = torch.stack(all_emb, dim=1).mean(dim=1)
+        return final[:self.user_embedding.num_embeddings], final[self.user_embedding.num_embeddings:]
 
-# --------------------------------------------------------------------------- #
-# 1. Reproducibility helper
-# --------------------------------------------------------------------------- #
-def set_seed(seed: int = 42) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark     = False
+# ===== Load mappings from train set ===== #
+train_df = pd.read_csv(TRAIN_PATH)
+user2idx = {u: i for i, u in enumerate(train_df["user_id"].unique())}
+item2idx = {i: j for j, i in enumerate(train_df["item_id"].unique())}
 
+n_users = len(user2idx)
+n_items = len(item2idx)
 
-# --------------------------------------------------------------------------- #
-# 2. Small utility: edge list  →  {user: {item,…}}
-# --------------------------------------------------------------------------- #
-def build_user_pos(edge_index: np.ndarray, n_users: int) -> dict[int, set[int]]:
-    user_pos: dict[int, set[int]] = defaultdict(set)
-    for u, i in zip(edge_index[0], edge_index[1]):
-        user_pos[int(u)].add(int(i) - n_users)      # shift items back to 0-based
-    return user_pos
+train_df["uid"] = train_df["user_id"].map(user2idx)
+train_df["iid"] = train_df["item_id"].map(item2idx)
 
+# ===== Build full graph (from train_df only!) ===== #
+edge_index = torch.LongTensor([
+    np.concatenate([train_df["uid"], train_df["iid"] + n_users]),
+    np.concatenate([train_df["iid"] + n_users, train_df["uid"]])
+])
 
-# --------------------------------------------------------------------------- #
-# 3. Main
-# --------------------------------------------------------------------------- #
-def main() -> None:
-    set_seed()
+deg = degree(edge_index[0], num_nodes=n_users + n_items)
+inv_sqrt = deg.pow(-0.5)
+inv_sqrt[torch.isinf(inv_sqrt)] = 0
+norm = inv_sqrt[edge_index[0]] * inv_sqrt[edge_index[1]]
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using {device}")
+data = Data(
+    num_nodes=n_users + n_items,
+    edge_index=edge_index,
+    edge_weight=norm
+).to(DEVICE)
 
-    # -------- ➊ load TRAIN graph (needed for embeddings) -------------------- #
-    edge_train, n_users, n_items, *_ = load_data("assignment3/data/train.csv")
-    user_pos_train = build_user_pos(edge_train, n_users)
+# ===== Load trained model ===== #
+model = LightGCN(n_users, n_items, EMB_DIM, N_LAYERS).to(DEVICE)
+model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
+model.eval()
 
-    # -------- ➋ load TEST edges (ground truth) ----------------------------- #
-    edge_test, _, _, *_ = load_data("assignment3/data/test.csv")
-    user_pos_test = build_user_pos(edge_test, n_users)
+# ===== Compute embeddings ===== #
+with torch.no_grad():
+    u_emb, i_emb = model(data.edge_index, data.edge_weight)
 
-    # -------- ➌ rebuild model skeleton ------------------------------------- #
-    edge_index_t = torch.tensor(edge_train, dtype=torch.long, device=device)
+u_emb_np = u_emb.cpu().numpy()
+i_emb_np = i_emb.cpu().numpy()
 
-    # Positional arguments → no incorrect keyword names possible
-    model = LightGCN(
-        n_users,          # #users
-        n_items,          # #items
-        64,               # embedding_dim (must match training)
-        3,                # n_layers      (must match training)
-        edge_index=edge_index_t,
-    ).to(device)
+# ===== Build FAISS index ===== #
+index = faiss.IndexFlatIP(EMB_DIM)
+index.add(i_emb_np)
 
-    # -------- ➍ load trained weights --------------------------------------- #
-    ckpt_path = "assignment3\lightgcn\lightgcn_model.pt"          # or your full/path/to/file.pt
-    ckpt      = torch.load(ckpt_path, map_location=device)
+# ===== Load test data and map IDs ===== #
+test_df = pd.read_csv(TEST_PATH)
+test_df = test_df[
+    test_df["user_id"].isin(user2idx) & test_df["item_id"].isin(item2idx)
+].copy()
 
-    # -----------------------------------------------------------------
-    # rename old parameter names to the new ones expected by LightGCN
-    # -----------------------------------------------------------------
-    rename = {
-        "user_embedding.weight":  "embedding_user.weight",
-        "item_embedding.weight":  "embedding_item.weight",
-    }
-    for old_key, new_key in rename.items():
-        if old_key in ckpt and new_key not in ckpt:
-            ckpt[new_key] = ckpt.pop(old_key)
+test_df["uid"] = test_df["user_id"].map(user2idx)
+test_df["iid"] = test_df["item_id"].map(item2idx)
 
-    # now load without errors
-    model.load_state_dict(ckpt, strict=True)
-    model.eval()
+# ===== Ground truth dictionary ===== #
+gt = test_df.groupby("uid")["iid"].apply(set).to_dict()
 
-    # -------- ➎ evaluate ---------------------------------------------------- #
-    print("Evaluating on test set …")
-    with torch.no_grad():
-        evaluate_batched(
-            model,
-            user_pos_train,
-            user_pos_test,
-            n_users,
-            n_items,
-            K=10,            # or 20 / 50 …
-            batch_size=512,  # tweak if you still hit memory limits
-            device=device,
-        )
+# ===== Training items for filtering ===== #
+train_items = train_df.groupby("uid")["iid"].apply(set).to_dict()
 
+# ===== Recall@10 evaluation ===== #
+def recall_k(preds, truth, k=10):
+    hits = 0
+    total = 0
+    for u in truth:
+        pred_u = preds.get(u, [])
+        hits += len(set(pred_u[:k]) & truth[u])
+        total += len(truth[u])
+    return hits / total if total > 0 else 0.0
 
-if __name__ == "__main__":
-    main()
+# ===== Generate predictions ===== #
+preds = {}
+for uid in gt.keys():
+    user_vector = u_emb_np[uid].reshape(1, -1).astype("float32")
+    _, indices = index.search(user_vector, 20)  # get more for filtering
+
+    seen = train_items.get(uid, set())
+    recommended = [i for i in indices[0] if i not in seen][:10]  # filter training items
+
+    preds[uid] = recommended
+
+print("Debugging info:")
+print(f"Number of test users after filtering: {len(gt)}")
+
+# Print a sample user’s ground truth and predictions
+sample_uid = next(iter(gt))
+print(f"Sample user ID: {sample_uid}")
+print("Ground truth items:", gt[sample_uid])
+
+user_vector = u_emb_np[sample_uid].reshape(1, -1).astype("float32")
+_, indices = index.search(user_vector, 20)
+seen = train_items.get(sample_uid, set())
+recommended = [i for i in indices[0] if i not in seen][:10]
+
+print("Recommended items:", recommended)
+print("Intersection with ground truth:", set(recommended) & gt[sample_uid])
+
+# Reverse index
+idx2item = {v: k for k, v in item2idx.items()}
+
+print("Ground truth original item IDs:", [idx2item[iid] for iid in gt[sample_uid]])
+print("Recommended original item IDs:", [idx2item[i] for i in recommended])
+# ===== Compute Recall@10 ===== #
+recall10 = recall_k(preds, gt, k=10)
+print(f"Final Recall@10 on test set: {recall10:.4f}")
