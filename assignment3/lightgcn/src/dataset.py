@@ -1,73 +1,60 @@
 import pandas as pd
 import numpy as np
 import random
+import torch
 from collections import defaultdict
 
 def load_data(path="data/train.csv"):
+    # Load mappings from train set
     df = pd.read_csv(path)
     assert "user_id" in df.columns and "item_id" in df.columns
 
-    user_map = {u: i for i, u in enumerate(df["user_id"].unique())}
-    item_map = {i: j for j, i in enumerate(df["item_id"].unique())}
-    df["uid"] = df["user_id"].map(user_map)
-    df["iid"] = df["item_id"].map(item_map)
+    user2idx = {u: i for i, u in enumerate(df["user_id"].unique())}
+    item2idx = {i: j for j, i in enumerate(df["item_id"].unique())}
 
-    n_users = len(user_map)
-    n_items = len(item_map)
+    n_users = len(user2idx)
+    n_items = len(item2idx)
 
-    user_nodes = df["uid"].to_numpy()
-    item_nodes = df["iid"].to_numpy() + n_users
-    edge_index = np.stack([user_nodes, item_nodes], axis=0)
+    df["uid"] = df["user_id"].map(user2idx)
+    df["iid"] = df["item_id"].map(item2idx)
 
-    # For sampling
-    global user_pos_dict
-    user_pos_dict = defaultdict(set)
-    for u, i in zip(user_nodes, item_nodes):
-        user_pos_dict[u].add(i)
+    # Build full graph 
+    edge_index = torch.LongTensor([
+        np.concatenate([df["uid"], df["iid"] + n_users]),
+        np.concatenate([df["iid"] + n_users, df["uid"]])
+    ])
 
-    return edge_index, n_users, n_items, user_map, item_map
+    return df, edge_index, n_users, n_items, user2idx, item2idx
 
 
-def split_data(
-    edge_index: np.ndarray,
-    n_users: int,
-    n_items: int,
-    val_ratio: float = 0.10,
-):
-    """
-    Split each user’s interactions into train/val.
+def split_data(CONFIG, edge_index, n_users, n_items, val_ratio=0.1):
+    if isinstance(edge_index, torch.Tensor):
+        edge_index = edge_index.cpu().numpy()
 
-    Returns
-    -------
-    edge_index_train : np.ndarray(2, E_train)
-        Only the training edges.
-    user_pos_train   : dict[int, set[int]]
-        Positives per user (0-based item ids) for training.
-    user_pos_val     : dict[int, set[int]]
-        Positives per user for validation.
-    """
-    user_interactions: dict[int, list[int]] = defaultdict(list)
-    for u, i in zip(edge_index[0], edge_index[1]):
-        user_interactions[int(u)].append(int(i) - n_users)  # shift to [0, n_items)
+    user_interactions = defaultdict(list)
+    # only collect u < n_users, and only when the neighbor is an item
+    for u, v in zip(edge_index[0], edge_index[1]):
+        u, v = int(u), int(v)
+        if u < n_users and v >= n_users:
+            user_interactions[u].append(v - n_users)
 
-    user_pos_train: dict[int, set[int]] = defaultdict(set)
-    user_pos_val: dict[int, set[int]] = defaultdict(set)
+    user_pos_train = defaultdict(set)
+    user_pos_val = defaultdict(set)
 
     for u, items in user_interactions.items():
-        if len(items) == 1:                              # keep singleton in train
-            user_pos_train[u].update(items)
+        if len(items) == 1:
+            user_pos_train[u].add(items[0])
             continue
 
-        n_val = max(1, int(len(items) * val_ratio))      # guarantee ≥1 val if possible
+        n_val = max(1, int(len(items) * val_ratio))
         val_items = set(random.sample(items, n_val))
         train_items = set(items) - val_items
 
         user_pos_train[u].update(train_items)
         user_pos_val[u].update(val_items)
 
-    # Build edge_index for training only (shift items back by +n_users)
-    train_edges = [(u, i + n_users) for u, items in user_pos_train.items() for i in items]
-    edge_index_train = np.array(train_edges, dtype=np.int64).T  # shape (2, E_train)
+    train_edges = [(u, i + n_users) for u, train_items in user_pos_train.items() for i in train_items]
+    edge_index_train = np.array(train_edges, dtype=np.int64).T
 
     return edge_index_train, user_pos_train, user_pos_val
 
@@ -79,10 +66,10 @@ def sample_batch(user_pos, n_users, n_items, batch_size):
     neg_items = []
 
     for u in users:
-        pos = random.choice(list(user_pos[u]))
+        pos = random.choice(list(user_pos[u]))  
         while True:
             neg = random.randint(0, n_items - 1)
-            if neg not in user_pos[u]:
+            if neg not in user_pos[u]:    
                 break
         pos_items.append(pos)
         neg_items.append(neg)
