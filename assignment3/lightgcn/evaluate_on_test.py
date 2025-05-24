@@ -13,10 +13,10 @@ from collections import defaultdict
 # Configuration 
 TRAIN_PATH = "assignment3/data/train.csv"
 TEST_PATH  = "assignment3/data/test.csv"
-MODEL_PATH = "assignment3/lightgcn/lightgcn_model_final.pt"
-EMB_DIM    = 64
-N_LAYERS   = 4
-K          = 10  # top-K recommendations
+MODEL_PATH = "assignment3/lightgcn/lightgcn_model2.pt"
+EMB_DIM    = 128
+N_LAYERS   = 3
+K          = 100  # top-K recommendations
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -69,16 +69,24 @@ faiss_index.add(i_emb_np)
 # Load & prepare TEST set 
 df_test = pd.read_csv(TEST_PATH)
 # Keep only users/items seen in training
-df_test = df_test[
-    df_test["user_id"].isin(user2idx) &
-    df_test["item_id"].isin(item2idx)
-].copy()
+import pickle
+with open("assignment3/lightgcn/user2idx.pkl", "rb") as f:
+    user2idx = pickle.load(f)
+with open("assignment3/lightgcn/item2idx.pkl", "rb") as f:
+    item2idx = pickle.load(f)
 df_test["uid"] = df_test["user_id"].map(user2idx)
 df_test["iid"] = df_test["item_id"].map(item2idx)
 
 # Create ground-truth and seen-items dicts
 gt = df_test.groupby("uid")["iid"].apply(set).to_dict()
 train_seen = train_df.groupby("uid")["iid"].apply(set).to_dict()
+
+print("Number of test users:", len(gt))
+print("Test users example:", list(gt.keys())[:5])
+for uid, items in list(gt.items())[:5]:
+    print("User", uid, "test items:", items)
+    print("User", uid, "train seen:", train_seen.get(uid, set()))
+    print("User", uid, "test unseen:", items - train_seen.get(uid, set()))
 
 # Generate top-K recs, filtering out train-seen items 
 preds = {}
@@ -92,6 +100,14 @@ for uid, true_items in gt.items():
     recs = [i for i in idxs[0] if i not in seen][:K]
     preds[uid] = recs
 
+for uid, recs in list(preds.items())[:5]:
+    print("User", uid, "recommended items:", recs)
+
+# for uid in gt:
+#     seen = train_seen.get(uid, set())
+#     num_unseen = n_items - len(seen)
+#     print(f"User {uid} can be recommended {num_unseen} items (not seen in train)")
+
 # Compute Recall@K 
 hits = 0
 total = 0
@@ -102,3 +118,44 @@ for uid, true_items in gt.items():
 recall_at_k = hits / total if total > 0 else 0.0
 
 print(f"Final Recall@{K}: {recall_at_k:.4f}")
+
+# Print out test item ID, embedding index, and recommended indices/IDs for user 120
+test_user = 120
+test_item_ids = df_test[df_test["uid"] == test_user]["item_id"].tolist()
+test_item_iids = df_test[df_test["uid"] == test_user]["iid"].tolist()
+
+first_10 = list(item2idx.items())[:10]
+print("First 10 of item2idx:", first_10)
+
+print("User", test_user, "test item_id:", test_item_ids)
+print("User", test_user, "test item iid (embedding index):", test_item_iids)
+print("User", test_user, "recommended item indices:", preds[test_user])
+# Now also print the *item_id* for each recommended embedding index:
+inv_item2idx = {v: k for k, v in item2idx.items()}
+rec_item_ids = [inv_item2idx[i] for i in preds[test_user]]
+print("User", test_user, "recommended item_ids:", rec_item_ids)
+
+print("Does the recommended list include the test iid?", test_item_iids[0] in preds[test_user])
+print("Does the recommended list include the test item id?", test_item_ids[0] in rec_item_ids)
+
+import random
+random_preds = {}
+for uid in gt:
+    # Generate K random item indices per user (make sure not to recommend items not in embedding range)
+    # If you want to exclude train_seen items like your model, use:
+    seen = train_seen.get(uid, set())
+    pool = [i for i in range(n_items) if i not in seen]
+    if len(pool) < K:
+        pool = list(range(n_items))  # fallback to all items
+    random_preds[uid] = random.sample(pool, K)
+
+# Now compute Recall@K for random
+hits = 0
+total = 0
+for uid, true_items in gt.items():
+    recs = random_preds.get(uid, [])
+    hits += len(set(recs) & true_items)
+    total += len(true_items)
+random_recall = hits / total if total > 0 else 0.0
+
+print(f"Random Recall@{K}: {random_recall:.4f}")
