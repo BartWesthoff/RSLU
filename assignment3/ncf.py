@@ -1,48 +1,63 @@
-# %%
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-meta_data = pd.read_csv('data/item_meta.csv').drop(columns=['images', 'main_category', 'bought_together', 'videos', 'categories'])
+from tqdm import tqdm
+
+# --- Load Data ---
+meta_data = pd.read_csv('assignment3/data/item_meta.csv').drop(
+    columns=['images', 'main_category', 'bought_together', 'videos', 'categories']
+)
 meta_data['description'] = meta_data['description'].fillna('')
 meta_data['features'] = meta_data['features'].fillna('')
 meta_data['title'] = meta_data['title'].fillna('')
 meta_data['content'] = meta_data['title'] + ' ' + meta_data['description'] + ' ' + meta_data['features']
-# sample_submission = pd.read_csv('data/sample_submission.csv')
-df_train = pd.read_csv('data/train.csv')
-test = pd.read_csv('data/test.csv')
-# create 1 big train set
-# train = pd.concat([train, test], axis=0)
 
-# %%
-# print(len(set(train['user_id']).intersection(set(sample_submission['user_id'])))) # 892
-# print(len(set(train['user_id']).intersection(set(sample_submission['user_id'])))) # 892
-print(len(set(df_train['user_id']).intersection(set(test['user_id']))))  # 1836
-print(test['user_id'].nunique(),df_train['user_id'].nunique()) # 1836 323625
+sample_submission = pd.read_csv('assignment3/data/sample_submission.csv')
+df = pd.read_csv('assignment3/data/train.csv')  # Main interaction data
+test = pd.read_csv('assignment3/data/test.csv')  # For leaderboard, not used in splitting
 
-# %%
-# test_user_ids = sample_submission['ID'].unique()
-# len(test_user_ids)
+# --- Temporal Train/Val Split ---
+df = df.sort_values(['user_id', 'timestamp'])
 
-# %%
-# test_user_ids_invalid = set(test_user_ids) - set(train['user_id'].unique())
-# len(test_user_ids_invalid) # 0
+train_rows, val_rows = [], []
 
-# %%
-# df = pd.merge(train, meta_data, on='item_id', how='left')
+for user_id, user_df in df.groupby('user_id'):
+    user_df = user_df.sort_values('timestamp')
+    n = len(user_df)
+    if n < 2:
+        train_rows.append(user_df)
+        continue
+    split = int(np.floor(0.9 * n))
+    train_rows.append(user_df.iloc[:split])
+    val_rows.append(user_df.iloc[split:])
 
-# %%
-user_encoder = LabelEncoder()
-item_encoder = LabelEncoder()
-df_train['user'] = user_encoder.fit_transform(df['user_id'])
-df_train['item'] = item_encoder.fit_transform(df['item_id'])
+train_df = pd.concat(train_rows, axis=0).reset_index(drop=True)
+val_df = pd.concat(val_rows, axis=0).reset_index(drop=True)
 
-num_users = df_train['user'].nunique()
-num_items = df_train['item'].nunique()
+print("Train shape:", train_df.shape)
+print("Validation shape:", val_df.shape)
 
+# --- Remap User/Item Indices using only training data ---
+sorted_item_ids = sorted(train_df['item_id'].unique())
+sorted_user_ids = sorted(train_df['user_id'].unique())
+user2idx = {uid: idx for idx, uid in enumerate(sorted_user_ids)}
+item2idx = {iid: idx for idx, iid in enumerate(sorted_item_ids)}
+idx2user = {idx: uid for idx, uid in enumerate(sorted_user_ids)}
+idx2item = {idx: iid for idx, iid in enumerate(sorted_item_ids)}
+
+train_df['user'] = train_df['user_id'].map(user2idx)
+train_df['item'] = train_df['item_id'].map(item2idx)
+val_df = val_df[val_df['user_id'].isin(user2idx) & val_df['item_id'].isin(item2idx)]
+val_df['user'] = val_df['user_id'].map(user2idx)
+val_df['item'] = val_df['item_id'].map(item2idx)
+
+num_users = train_df['user'].nunique()
+num_items = train_df['item'].nunique()
+
+# --- Dataset and DataLoader ---
 class InteractionDataset(Dataset):
     def __init__(self, dataframe):
         self.users = torch.tensor(dataframe['user'].values, dtype=torch.long)
@@ -54,7 +69,6 @@ class InteractionDataset(Dataset):
     def __getitem__(self, idx):
         return self.users[idx], self.items[idx]
 
-train_df, val_df = train_test_split(df_train[['user', 'item']], test_size=0.1, random_state=42)
 train_dataset = InteractionDataset(train_df)
 val_dataset = InteractionDataset(val_df)
 train_loader = DataLoader(train_dataset, batch_size=1024, shuffle=True)
@@ -98,13 +112,11 @@ def sample_negatives(df, num_items, num_neg=1):
     np.random.shuffle(all_samples)
     return all_samples
 
-# %%
 test_user_ids_invalid = set(test['user_id'].unique()) - set(train_df['user'].unique())
 len(test_user_ids_invalid)
 
-# %%
 # Simple train loop
-EPOCHS = 10
+EPOCHS = 5
 for epoch in range(EPOCHS):
     model.train()
     samples = sample_negatives(train_df, num_items, num_neg=2)
@@ -121,43 +133,65 @@ for epoch in range(EPOCHS):
     optimizer.step()
     print(f"Epoch {epoch + 1}: loss = {loss.item():.4f}")
 
-# %%
+
 def recommend_top_k(model, user_ids, k=10):
     model.eval()
-    all_items = torch.arange(num_items).to(device)
-    user_tensor = torch.tensor(user_ids).to(device)
     recs = {}
+    all_items = torch.arange(len(item2idx)).to(device)
+
     with torch.no_grad():
-        for user in user_tensor:
-            user_batch = user.repeat(num_items)
-            scores = model(user_batch, all_items)
-            topk_items = torch.topk(scores, k).indices.cpu().numpy()
-            recs[int(user.item())] = item_encoder.inverse_transform(topk_items)
+        for raw_uid in tqdm(user_ids, desc="Generating recommendations"):
+            if raw_uid not in user2idx:
+                continue  
+            user_idx = user2idx[raw_uid]
+            user_tensor = torch.tensor([user_idx] * len(item2idx)).to(device)
+            scores = model(user_tensor, all_items)
+            topk_indices = torch.topk(scores, k).indices.cpu().numpy()
+            topk_raw_item_ids = [idx2item[i] for i in topk_indices]
+            recs[raw_uid] = topk_raw_item_ids
     return recs
 
-# %%
 def recall_at_k(preds, ground_truth, k=10):
     hits = 0
-    for u in ground_truth:
+    total = 0
+    for u in tqdm(ground_truth, desc="Calculating recall"):
         if u not in preds:
             continue
         gt_items = ground_truth[u]
         pred_items = preds[u][:k]
         hits += len(set(pred_items) & set(gt_items))
-    total = sum(len(v) for v in ground_truth.values())
+        total += len(gt_items)
+    print(f"Total hits: {hits}, Total relevant: {total}, Final recall: {hits / total if total > 0 else 0.0:.4f}")
     return hits / total if total > 0 else 0.0
+
+print(len(idx2item), num_items)
+print(set(range(num_items)) - set(idx2item.keys()))
+
+val_filtered = val_df[val_df['user'].isin(user2idx) & val_df['item'].isin(item2idx)]
+ground_truth_val = val_filtered.groupby('user_id')['item_id'].apply(list).to_dict()
+val_user_ids = val_filtered['user_id'].unique()
+top_k_recs_val = recommend_top_k(model, val_user_ids, k=10)
+recall_val = recall_at_k(top_k_recs_val, ground_truth_val, k=10)
+print(f"Recall@10 on temporal validation set: {recall_val:.4f}")
+
+
 test = test.sort_values(['user_id', 'item_id']).reset_index(drop=True)
-seen_user_ids = set(user_encoder.classes_)
+seen_user_ids = set(user2idx.keys())
+seen_item_ids = set(item2idx.keys())
+
+# Filter to known users/items
+test_filtered = test[test['user_id'].isin(seen_user_ids) & test['item_id'].isin(seen_item_ids)]
+
+# Map to indices
+test_filtered['user'] = test_filtered['user_id'].map(user2idx)
+test_filtered['item'] = test_filtered['item_id'].map(item2idx)
+
+# Build ground truth in raw ID space (to match predictions)
+ground_truth = test_filtered.groupby('user_id')['item_id'].apply(list).to_dict()
+
+# Generate predictions
 test_user_ids = test['user_id'].unique()
-top_k_recs = recommend_top_k(model, test_user_ids,k=10)
-test_encoded = test.copy()
-test_encoded = test_encoded[test_encoded['user_id'].isin(seen_user_ids)]
-test_encoded = test_encoded[test_encoded['item_id'].isin(item_encoder.classes_)]
-test_encoded['user'] = user_encoder.transform(test_encoded['user_id'])
-test_encoded['item'] = item_encoder.transform(test_encoded['item_id'])
-ground_truth = test_encoded.groupby('user')['item'].apply(list).to_dict()
+top_k_recs = recommend_top_k(model, test_user_ids, k=10)
+# Evaluate
 recall = recall_at_k(top_k_recs, ground_truth, k=10)
-print(f"Recall@10 on test set: {recall:0.4f}")
-len(top_k_recs)
-
-
+print(f"Recall@10 on test set: {recall:.4f}")
